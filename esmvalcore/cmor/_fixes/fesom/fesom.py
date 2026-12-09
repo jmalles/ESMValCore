@@ -9,9 +9,13 @@ from iris import Constraint
 from iris.coords import DimCoord
 from iris.cube import CubeList
 
-from ..icon._base_fixes import NegateData
-from ..icon.icon import AllVars as AllVars_ICON
-from ..shared import add_scalar_typesi_coord, fix_ocean_depth_coord
+from esmvalcore.cmor._fixes.icon._base_fixes import NegateData
+from esmvalcore.cmor._fixes.icon.icon import AllVars as AllVars_ICON
+from esmvalcore.cmor._fixes.shared import (
+    add_scalar_typesi_coord,
+    fix_ocean_depth_coord,
+)
+
 from ._base_fixes import FesomFix
 
 logger = logging.getLogger(__name__)
@@ -51,15 +55,8 @@ class AllVars(FesomFix, AllVars_ICON):
         if self._is_unstructured_grid(lat_idx, lon_idx):
             self._fix_mesh(cube, lat_idx)
 
-        # Fix scalar coordinates
-        # self.fix_scalar_coords(cube)
-
         # Fix metadata of variable
         self.fix_var_metadata(cube)
-
-        # lon = self.fix_lon_metadata(cube)
-        # self._set_range_in_0_360(lon)
-        # self.fix_lat_metadata(cube)
 
         return CubeList([cube])
 
@@ -124,10 +121,13 @@ class AllVars(FesomFix, AllVars_ICON):
         # Find index of mesh dimension (= single unnamed dimension)
         n_unnamed_dimensions = cube.ndim - len(cube.dim_coords)
         if n_unnamed_dimensions != 1:
-            raise ValueError(
+            msg = (
                 f"Cannot determine coordinate dimension for coordinate "
                 f"'{coord_name}', cube does not contain a single unnamed "
-                f"dimension:\n{cube}",
+                f"dimension:\n{cube}"
+            )
+            raise ValueError(
+                msg,
             )
         coord_dims = ()
         for idx in range(cube.ndim):
@@ -172,9 +172,6 @@ class AllVars(FesomFix, AllVars_ICON):
             # for i, mesh_coord in enumerate(mesh.to_MeshCoords('face')):
             for mesh_coord in mesh.to_MeshCoords("face"):
                 cube.add_aux_coord(mesh_coord, mesh_idx)
-            # lon = self.fix_lon_metadata(cube)
-            # self._set_range_in_0_360(lon)
-            # self.fix_lat_metadata(cube)
 
 
 Mlotst = NegateData
@@ -186,16 +183,3 @@ class Siconc(FesomFix):
         cube = self.get_cube(cubes)
         add_scalar_typesi_coord(cube)
         return CubeList([cube])
-
-
-# class Tos(FesomFix):
-#     """Fixes for ``tos``."""
-
-#     def fix_metadata(self, cubes):
-#         """Fix metadata."""
-#         cube = (
-#             self.get_cube(cubes, var_name='sst')
-#         )
-#         cube.var_name = self.vardef.short_name
-#         cube.units = 'degC'
-#         return CubeList([cube])

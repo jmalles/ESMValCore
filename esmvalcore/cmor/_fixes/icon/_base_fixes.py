@@ -2,32 +2,37 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import shutil
 import warnings
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlparse
 
-import dask.array as da
 import iris
 import numpy as np
 import pandas as pd
 import requests
 from cf_units import Unit
 from iris import NameConstraint
-from iris.coords import AuxCoord, Coord, DimCoord
-from iris.cube import Cube, CubeList
+from iris.coords import AuxCoord, DimCoord
+from iris.cube import CubeList
 from iris.mesh import Connectivity, MeshXY
 
-import esmvalcore.local
+import esmvalcore.io.local
 from esmvalcore.cmor._fixes.native_datasets import NativeDatasetFix
 from esmvalcore.config._data_sources import _get_data_sources
 from esmvalcore.iris_helpers import add_leading_dim_to_cube, date2num
+
+if TYPE_CHECKING:
+    from iris.coords import Coord
+    from iris.cube import Cube
 
 logger = logging.getLogger(__name__)
 
@@ -93,22 +98,6 @@ class IconFix(NativeDatasetFix):
         # Extract node coordinates from horizontal grid
         (node_lat, node_lon) = self._get_node_coords(horizontal_grid)
 
-        if not self.extra_facets.get("ugrid", True):
-            lat_coord = iris.coords.AuxCoord(
-                points=face_lat.points,
-                bounds=face_lat.bounds,
-                standard_name="latitude",
-                var_name="lat",
-                units="degrees_north",
-            )
-            lon_coord = iris.coords.AuxCoord(
-                points=face_lon.points,
-                bounds=face_lat.bounds,
-                standard_name="longitude",
-                var_name="lon",
-                units="degrees_east",
-            )
-            return lon_coord, lat_coord
         # The bounds given by the face coordinates slightly differ from the
         # bounds determined by the connectivity. We arbitrarily assume here
         # that the information given by the connectivity is correct.
@@ -129,16 +118,7 @@ class IconFix(NativeDatasetFix):
                 "node coordinate ('vlat'). Using bounds defined by "
                 "connectivity.",
             )
-            if not da.allclose(da.abs(face_lat.bounds[idx_notclose]), 90.0):
-                logger.warning(
-                    "Longitude bounds of the face coordinate ('clon_vertices' in "
-                    "the grid file) differ from the corresponding values "
-                    "calculated from the connectivity ('vertex_of_cell') and the "
-                    "node coordinate ('vlon'). Note that these values are allowed "
-                    "to differ by 360° or at the poles of the grid. Using bounds "
-                    "defined by connectivity.",
-                )
-            face_lon.bounds = node_lon.points[conn_node_inds]
+        face_lat.bounds = node_lat.points[conn_node_inds]
 
         # Longitude: there might be differences at the poles, where the
         # longitude information does not matter (-> check that the only large
@@ -160,6 +140,7 @@ class IconFix(NativeDatasetFix):
                 "to differ by 360° or at the poles of the grid. Using bounds "
                 "defined by connectivity.",
             )
+        face_lon.bounds = node_lon.points[conn_node_inds]
 
         # Create mesh
         connectivity = Connectivity(
@@ -183,9 +164,7 @@ class IconFix(NativeDatasetFix):
                 f"necessary to download the ICON horizontal grid file:\n"
                 f"{cube}"
             )
-            raise ValueError(
-                msg,
-            )
+            raise ValueError(msg)
         grid_url = cube.attributes[self.GRID_FILE_ATTR]
         parsed_url = urlparse(grid_url)
         grid_name = Path(parsed_url.path).name
@@ -244,9 +223,7 @@ class IconFix(NativeDatasetFix):
                     f"relative to the auxiliary_data_dir "
                     f"'{self.session['auxiliary_data_dir']}')"
                 )
-                raise FileNotFoundError(
-                    msg,
-                )
+                raise FileNotFoundError(msg)
             path = new_path
         return path
 
@@ -347,17 +324,17 @@ class IconFix(NativeDatasetFix):
 
     def _get_grid_from_rootpath(self, grid_name: str) -> CubeList | None:
         """Try to get grid from the ICON rootpath."""
-        glob_patterns: list[Path] = []
         for data_source in _get_data_sources(self.session, "ICON"):  # type: ignore[arg-type]
-            if isinstance(data_source, esmvalcore.local.LocalDataSource):
-                glob_patterns.extend(
-                    data_source._get_glob_patterns(**self.extra_facets),  # noqa: SLF001
-                )
-        possible_grid_paths = [d.parent / grid_name for d in glob_patterns]
-        for grid_path in possible_grid_paths:
-            if grid_path.is_file():
-                logger.debug("Using ICON grid file '%s'", grid_path)
-                return self._load_cubes(grid_path)
+            if isinstance(data_source, esmvalcore.io.local.LocalDataSource):
+                ds = copy.deepcopy(data_source)
+                ds.filename_template = grid_name
+                icon_grid_facets = dict(self.extra_facets)
+                icon_grid_facets.pop("timerange", None)
+                icon_grid_facets["frequency"] = "fx"
+                files = ds.find_data(**icon_grid_facets)
+                if files:
+                    logger.debug("Using ICON grid file '%s'", files[0])
+                    return files[0].to_iris()
         return None
 
     def _get_downloaded_grid(self, grid_url: str, grid_name: str) -> CubeList:
@@ -537,21 +514,8 @@ class IconFix(NativeDatasetFix):
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
-                message="Ignoring netCDF variable .* invalid units .*",
-                category=UserWarning,
-                module="iris",
-            )  # iris < 3.8
-            warnings.filterwarnings(
-                "ignore",
-                message="Ignoring invalid units .* on netCDF variable .*",
-                category=UserWarning,
-                module="iris",
-            )  # iris >= 3.8
-            warnings.filterwarnings(
-                "ignore",
                 message="Failed to create 'height' dimension coordinate: The "
-                "'height' DimCoord bounds array must be strictly "
-                "monotonic.",
+                "'height' DimCoord bounds array must be strictly monotonic.",
                 category=UserWarning,
                 module="iris",
             )
@@ -574,8 +538,6 @@ class AllVarsBase(IconFix):
         """Fix metadata."""
         cubes = self.add_additional_cubes(cubes)
         cube = self.get_cube(cubes)
-
-        cube = self.mask_zeroes(cube)
 
         # Fix time
         if self.vardef.has_coord_with_standard_name("time"):
@@ -607,13 +569,8 @@ class AllVarsBase(IconFix):
         if cube.coords(long_name="depth_below_sea"):
             self._fix_depth(cube, cubes)
 
-        # Remove undesired lev coordinate with length 1
-        lev_coord = DimCoord(0.0, var_name="lev")
-        if cube.coords(lev_coord, dim_coords=True):
-            slices = [slice(None)] * cube.ndim
-            slices[cube.coord_dims(lev_coord)[0]] = 0
-            cube = cube[tuple(slices)]
-            cube.remove_coord(lev_coord)
+        # Remove undesired coordinates of length 1
+        cube = self._remove_undesired_coords(cube)
 
         # Fix latitude
         if self.vardef.has_coord_with_standard_name("latitude"):
@@ -678,9 +635,7 @@ class AllVarsBase(IconFix):
                 f"'{coord_name}', cube does not contain a single unnamed "
                 f"dimension:\n{cube}"
             )
-            raise ValueError(
-                msg,
-            )
+            raise ValueError(msg)
         coord_dims: tuple[()] | tuple[int] = ()
         for idx in range(cube.ndim):
             if not cube.coords(dimensions=idx, dim_coords=True):
@@ -706,9 +661,7 @@ class AllVarsBase(IconFix):
             f"'{self.vardef.short_name}', cube and other cubes in file do not "
             f"contain it"
         )
-        raise ValueError(
-            msg,
-        )
+        raise ValueError(msg)
 
     def _get_z_coord(
         self,
@@ -818,19 +771,33 @@ class AllVarsBase(IconFix):
 
     def _fix_depth(self, cube: Cube, cubes: CubeList) -> None:
         """Fix ocean depth coordinate."""
-        depth_coord = self.fix_depth_coord_metadata(cube)
+        depth_coord = cube.coord(long_name="depth_below_sea")
+        depth_var_name = depth_coord.var_name
+        depth_coord = self.fix_depth_coord_metadata(cube, coord=depth_coord)
         if depth_coord.has_bounds():
             return
 
-        # Try to get bounds of depth coordinate from depth_2 coordinate that
-        # might be present in other variables loaded from the same file
+        # ICON ocean output usually consists of two different depth
+        # coordinates, "depth" and "depth_2". One of them is the depth at the
+        # cell centers, the other at the cell boundaries. The nomenclature is
+        # not consistent on which coordinate is which. Thus, if possible, we
+        # try to add the cell boundaries from the other depth coordinate here
+        # (potentially available from other variables loaded from same file).
+        if depth_var_name == "depth":
+            other_depth_var_name = "depth_2"
+        else:
+            other_depth_var_name = "depth"
         for other_cube in cubes:
-            if not other_cube.coords(var_name="depth_2"):
+            if not other_cube.coords(var_name=other_depth_var_name):
                 continue
-            depth_2_coord = other_cube.coord(var_name="depth_2")
+            depth_2_coord = other_cube.coord(var_name=other_depth_var_name)
             depth_2_coord.convert_units(depth_coord.units)
             bounds = depth_2_coord.core_points()
-            depth_coord.bounds = np.stack((bounds[:-1], bounds[1:]), axis=-1)
+            if bounds.shape == (depth_coord.shape[0] + 1,):
+                depth_coord.bounds = np.stack(
+                    (bounds[:-1], bounds[1:]),
+                    axis=-1,
+                )
 
     def _fix_lat(self, cube: Cube) -> tuple[int, ...]:
         """Fix latitude coordinate of cube."""
@@ -1001,9 +968,7 @@ class AllVarsBase(IconFix):
                     f"got {datetime_point}. Use `shift_time=false` in the "
                     f"recipe to disable this feature"
                 )
-                raise ValueError(
-                    msg,
-                )
+                raise ValueError(msg)
 
         # Decadal data
         if "dec" in freq:
@@ -1096,9 +1061,7 @@ class AllVarsBase(IconFix):
                 f"Expected time units '{time_format}' in input file, got "
                 f"'{t_unit}'"
             )
-            raise ValueError(
-                msg,
-            )
+            raise ValueError(msg)
         new_t_units = Unit(
             "days since 1850-01-01",
             calendar="proleptic_gregorian",
@@ -1144,44 +1107,18 @@ class AllVarsBase(IconFix):
         time_coord.points = new_dt_points
         time_coord.units = new_t_units
 
-    def mask_zeroes(self, cube: Cube) -> Cube:
-        """Mask spatial cells that are zero for all times (in-place)."""
-        if not cube.coords("time"):
-            cube.data = da.ma.masked_equal(cube.core_data(), 0.0)
-            return cube
-        time_dims = cube.coord_dims("time")
-        if not time_dims:
-            cube.data = da.ma.masked_equal(cube.core_data(), 0.0)
-            return cube
-        t_axis = time_dims[0]
-
-        data = cube.core_data()
-
-        def _apply_mask(arr, mask):
-            if isinstance(arr, np.ma.MaskedArray):
-                combined = np.logical_or(arr.mask, mask)
-                cube.data = np.ma.MaskedArray(arr.data, mask=combined)
-            else:
-                cube.data = np.ma.MaskedArray(arr, mask=mask)
-
-        if isinstance(data, da.Array):
-            zero_cells = da.all(data == 0, axis=t_axis)
-            zero_full = da.broadcast_to(
-                da.expand_dims(zero_cells, axis=t_axis), data.shape
-            )
-            try:
-                import dask.array.ma as dma  # type: ignore
-
-                cube.data = dma.masked_where(zero_full, data)
-            except Exception:
-                _apply_mask(data.compute(), zero_full.compute())
-        else:
-            zero_cells = np.all(data == 0, axis=t_axis)
-            mask_full = np.broadcast_to(
-                np.expand_dims(zero_cells, axis=t_axis), data.shape
-            )
-            _apply_mask(data, mask_full)
-
+    def _remove_undesired_coords(self, cube: Cube) -> Cube:
+        """Remove undesired coordinates of length 1 from cube."""
+        coords_to_remove = [
+            DimCoord(0.0, var_name="lev"),
+            DimCoord(0.0, var_name="ice_class"),
+        ]
+        for coord in coords_to_remove:
+            if cube.coords(coord, dim_coords=True):
+                slices: list[int | slice] = [slice(None)] * cube.ndim
+                slices[cube.coord_dims(coord)[0]] = 0
+                cube = cube[tuple(slices)]
+                cube.remove_coord(coord)
         return cube
 
 
@@ -1192,3 +1129,56 @@ class NegateData(IconFix):
         """Fix data."""
         cube.data = -cube.core_data()
         return cube
+
+
+@dataclass(frozen=True, kw_only=True)
+class BasinToVariableMapping:
+    atlantic_arctic_ocean: str
+    indian_pacific_ocean: str
+    global_ocean: str
+
+
+class OceanBasinVariable(IconFix):
+    """Fixes for variables that use an ocean basin coordinate."""
+
+    basin_to_var: ClassVar[BasinToVariableMapping]
+
+    def fix_metadata(self, cubes: CubeList) -> CubeList:
+        """Fix metadata."""
+        preprocessed_cubes = CubeList([])
+        basin_coord = AuxCoord(
+            "placeholder",
+            standard_name="region",
+            long_name="ocean basin",
+            var_name="basin",
+        )
+        for basin_field in fields(self.basin_to_var):
+            basin = basin_field.name
+            basin_var_name = getattr(self.basin_to_var, basin)
+            cube = self.get_cube(cubes, var_name=basin_var_name)
+            cube.var_name = self.vardef.short_name
+            cube.standard_name = None
+            cube.long_name = None
+            cube.attributes.locals = {}
+
+            # Remove longitude coordinate (with length 1)
+            cube = cube[..., 0]
+            cube.remove_coord("longitude")
+
+            # Add scalar basin coordinate
+            cube.add_aux_coord(basin_coord.copy(basin), ())
+            preprocessed_cubes.append(cube)
+
+        final_cube = preprocessed_cubes.merge_cube()
+
+        # Dimension order should be (time, basin, ...)
+        new_order = [1, 0, *range(2, final_cube.ndim)]
+        final_cube.transpose(new_order)
+
+        # By default, merge_cube() sorts the coordinate alphabetically (i.e.,
+        # atlantic_arctic_ocean -> global_ocean -> indian_pacific_ocean). Thus,
+        # we need to restore the desired order (atlantic_arctic_ocean ->
+        # indian_pacific_ocean -> global_ocean).
+        final_cube = final_cube[:, [0, 2, 1], ...]
+
+        return CubeList([final_cube])

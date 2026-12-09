@@ -6,10 +6,11 @@ from pathlib import Path
 import dask.array as da
 import iris
 import numpy as np
+import xarray as xr
 from iris import Constraint
 from iris.mesh import Connectivity, MeshXY
 
-from ..icon.icon import IconFix
+from esmvalcore.cmor._fixes.icon.icon import IconFix
 
 logger = logging.getLogger(__name__)
 
@@ -82,24 +83,14 @@ class FesomFix(IconFix):
         n_faces = len(face_lat)
         n_vertices = int(len(indices) / n_faces)
 
-        # Reshaping to N_faces x M_nodes array
-        # indices = da.sort(da.reshape(da.from_array(indices),
-        #  (n_faces, n_vertices)))
-        indices = np.sort(np.reshape(indices, (n_faces, n_vertices)))
+        indices = np.reshape(indices, (n_faces, n_vertices))
 
         # Masking doubled node entries for the faces
-        duplicates = indices[:, 1:] == indices[:, :-1]
-        mask = np.full(np.shape(indices), False)
-        mask[:, 1:][duplicates] = -42
-        mask[mask == -42] = True
+        duplicates = indices[:, :, None] == indices[:, None, :]
+        tri_mask = np.tri(n_vertices, k=-1, dtype=bool)
+        mask = np.any(duplicates & tri_mask[None, :, :], axis=2)
 
-        # mask = np.full(np.shape(indices), True)
-        # for i in range(len(indices)):
-        #     # _, idx = da.unique(indices[i,:], return_index=True)
-        #     _, idx = np.unique(indices[i,:], return_index=True)
-        #     mask[i,idx] = False
-
-        ### Define the connectivity
+        # Define the connectivity
         connectivity = Connectivity(
             indices=da.ma.masked_array(indices, mask=mask),
             cf_role="face_node_connectivity",
@@ -140,14 +131,12 @@ class FesomFix(IconFix):
             units="degrees_east",
         )
 
-        mesh = MeshXY(
+        return MeshXY(
             topology_dimension=2,
             node_coords_and_axes=[(node_lat, "y"), (node_lon, "x")],
             connectivities=[connectivity],
             face_coords_and_axes=[(face_lat, "y"), (face_lon, "x")],
         )
-
-        return mesh
 
     def _get_grid_from_facet(self):
         """Get horizontal grid from user-defined facet `horizontal_grid`."""
@@ -165,14 +154,12 @@ class FesomFix(IconFix):
         try:
             self._horizontal_grids[grid_name] = self._load_cubes(grid_path)
             (
-                self._horizontal_grids[grid_name]
+                self._horizontal_grids[grid_name]  # noqa: B018
                 .extract_cube(Constraint("area of grid cell"))
                 .coord("longitude")
                 .points
             )
         except iris.exceptions.CoordinateNotFoundError:
-            import xarray as xr
-
             self._horizontal_grids[grid_name] = xr.open_dataset(grid_path)
 
         logger.debug("Loaded FESOM grid file from %s", grid_path)
