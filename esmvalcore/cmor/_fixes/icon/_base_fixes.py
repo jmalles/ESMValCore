@@ -25,7 +25,7 @@ from iris.coords import AuxCoord, DimCoord
 from iris.cube import CubeList
 from iris.mesh import Connectivity, MeshXY
 
-import esmvalcore.io.local
+import esmvalcore.local
 from esmvalcore.cmor._fixes.native_datasets import NativeDatasetFix
 from esmvalcore.config._data_sources import _get_data_sources
 from esmvalcore.iris_helpers import add_leading_dim_to_cube, date2num
@@ -325,7 +325,7 @@ class IconFix(NativeDatasetFix):
     def _get_grid_from_rootpath(self, grid_name: str) -> CubeList | None:
         """Try to get grid from the ICON rootpath."""
         for data_source in _get_data_sources(self.session, "ICON"):  # type: ignore[arg-type]
-            if isinstance(data_source, esmvalcore.io.local.LocalDataSource):
+            if isinstance(data_source, esmvalcore.local.LocalDataSource):
                 ds = copy.deepcopy(data_source)
                 ds.filename_template = grid_name
                 icon_grid_facets = dict(self.extra_facets)
